@@ -164,7 +164,8 @@ class KuaishouJsonStoreImplement(AbstractStore):
         await self.writer.write_single_item_to_json(item_type="comments", item=comment_item)
 
     async def store_creator(self, creator: Dict):
-        pass
+        # Was a no-op; keep parity with the jsonl/csv stores of other platforms.
+        await self.writer.write_single_item_to_json(item_type="creators", item=creator)
 
 
 class KuaishouJsonlStoreImplement(AbstractStore):
@@ -179,7 +180,9 @@ class KuaishouJsonlStoreImplement(AbstractStore):
         await self.writer.write_to_jsonl(item_type="comments", item=comment_item)
 
     async def store_creator(self, creator: Dict):
-        pass
+        # Was a no-op, so creator profiles were fetched and then dropped. The other
+        # platforms (e.g. douyin) already persist them the same way.
+        await self.writer.write_to_jsonl(item_type="creators", item=creator)
 
 
 class KuaishouSqliteStoreImplement(KuaishouDbStoreImplement):

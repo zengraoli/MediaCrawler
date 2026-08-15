@@ -38,6 +38,7 @@ from model.m_xiaohongshu import NoteUrlInfo, CreatorUrlInfo
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import xhs as xhs_store
 from tools import utils
+from tools import basic_search_mode  # [agent-scraping 补丁] 基础模式（免详情）搜索卡映射
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -163,24 +164,41 @@ class XiaoHongShuCrawler(AbstractCrawler):
                     if not notes_res or not notes_res.get("has_more", False):
                         utils.logger.info("[XiaoHongShuCrawler.search] No more content!")
                         break
-                    semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
-                    task_list = [
-                        self.get_note_detail_async_task(
-                            note_id=post_item.get("id"),
-                            xsec_source=post_item.get("xsec_source"),
-                            xsec_token=post_item.get("xsec_token"),
-                            semaphore=semaphore,
-                        ) for post_item in notes_res.get("items", {}) if post_item.get("model_type") not in ("rec_query", "hot_query")
-                    ]
-                    note_details = await asyncio.gather(*task_list)
-                    for note_detail in note_details:
-                        if note_detail:
-                            await xhs_store.update_xhs_note(note_detail)
-                            await self.get_notice_media(note_detail)
-                            note_ids.append(note_detail.get("note_id"))
-                            xsec_tokens.append(note_detail.get("xsec_token"))
+                    if config.ENABLE_SEARCH_BASIC_MODE:
+                        # [agent-scraping 补丁] 基础模式：不进详情，直接用搜索卡落盘（见 tools/basic_search_mode.py）
+                        basic_count = 0
+                        for post_item in notes_res.get("items", {}):
+                            if post_item.get("model_type") in ("rec_query", "hot_query"):
+                                continue
+                            basic_note = basic_search_mode.xhs_card_to_note(post_item)
+                            if not basic_note:
+                                continue
+                            await xhs_store.update_xhs_note(basic_note)
+                            note_ids.append(basic_note.get("note_id"))
+                            xsec_tokens.append(basic_note.get("xsec_token"))
+                            basic_count += 1
+                        utils.logger.info(f"[XiaoHongShuCrawler.search] Basic mode: stored {basic_count} notes from search cards (no detail requests)")
+                    else:
+                        semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
+                        task_list = [
+                            self.get_note_detail_async_task(
+                                note_id=post_item.get("id"),
+                                xsec_source=post_item.get("xsec_source"),
+                                xsec_token=post_item.get("xsec_token"),
+                                semaphore=semaphore,
+                            ) for post_item in notes_res.get("items", {}) if post_item.get("model_type") not in ("rec_query", "hot_query")
+                        ]
+                        note_details = await asyncio.gather(*task_list)
+                        for note_detail in note_details:
+                            if note_detail:
+                                await xhs_store.update_xhs_note(note_detail)
+                                await self.get_notice_media(note_detail)
+                                note_ids.append(note_detail.get("note_id"))
+                                xsec_tokens.append(note_detail.get("xsec_token"))
+                        # [agent-scraping 补丁] 本行原在分支外；note_details 只在详情分支存在，
+                        # 基础模式下会 UnboundLocalError，故收进 else 分支内。
+                        utils.logger.info(f"[XiaoHongShuCrawler.search] Note details: {note_details}")
                     page += 1
-                    utils.logger.info(f"[XiaoHongShuCrawler.search] Note details: {note_details}")
                     await self.batch_get_note_comments(note_ids, xsec_tokens)
 
                     # Sleep after each page navigation
@@ -239,6 +257,24 @@ class XiaoHongShuCrawler(AbstractCrawler):
 
     async def fetch_creator_notes_detail(self, note_list: List[Dict]):
         """Concurrently obtain the specified post list and save the data"""
+        if config.ENABLE_SEARCH_BASIC_MODE:
+            # [agent-scraping 补丁] Basic mode: store straight from the creator feed.
+            # Known cost (documented, accepted): no body text, no publish time at all
+            # (this feed carries neither a timestamp nor the corner tag the search feed
+            # has), and liked_count is a formatted string like "8.7万".
+            stored = 0
+            for post_item in note_list:
+                basic_note = basic_search_mode.xhs_creator_note_to_note(post_item)
+                if not basic_note:
+                    continue
+                await xhs_store.update_xhs_note(basic_note)
+                stored += 1
+            utils.logger.info(
+                f"[XiaoHongShuCrawler.fetch_creator_notes_detail] Basic mode: stored "
+                f"{stored} notes from the creator feed (no detail requests)"
+            )
+            return
+
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
         task_list = [
             self.get_note_detail_async_task(

@@ -66,12 +66,29 @@ async def update_kuaishou_video(video_item: Dict):
         "user_id": user_info.get("id"),
         "nickname": user_info.get("name"),
         "avatar": user_info.get("headerUrl", ""),
-        "liked_count": str(photo_info.get("realLikeCount")),
+        # The GraphQL feed exposes `realLikeCount`; the REST search feed uses
+        # `likeCount`. Accept both so either source maps to the same column.
+        "liked_count": str(
+            photo_info.get("realLikeCount")
+            if photo_info.get("realLikeCount") is not None
+            else photo_info.get("likeCount")
+        ),
         "viewd_count": str(photo_info.get("viewCount")),
+        # NOTE: the REST feed carries a `collectCount` key (the detail response has none),
+        # but it is deliberately NOT persisted. Two reasons, in order of weight:
+        #   1. KuaishouVideo has no `collected_count` column, and the DB/SQLite stores pass
+        #      the whole dict into the ORM — adding the key raises TypeError on insert.
+        #      A schema migration for this is tracked separately (todolist3-18).
+        #   2. It would buy nothing: measured 2026-07-31 across 40 posts (search and
+        #      creator, including a 314k-like video) the value is always 0 — Kuaishou does
+        #      not expose favourite counts publicly.
         "last_modify_ts": utils.get_current_timestamp(),
         "video_url": f"https://www.kuaishou.com/short-video/{video_id}",
         "video_cover_url": photo_info.get("coverUrl", ""),
-        "video_play_url": photo_info.get("photoUrl", ""),
+        # [agent-scraping 补丁] photoUrl is a playable/downloadable media URL and only
+        # exists to feed the downloader — see the douyin store for the same rule.
+        # video_url (the landing page) and video_cover_url (a thumbnail) always stay.
+        "video_play_url": photo_info.get("photoUrl", "") if config.ENABLE_GET_MEIDAS else "",
         "source_keyword": source_keyword_var.get(),
     }
     utils.logger.info(

@@ -420,7 +420,18 @@ class KuaishouCrawler(AbstractCrawler):
         utils.logger.info(
             "[KuaiShouCrawler.get_creators_and_videos] Begin get kuaishou creators"
         )
+        # [agent-scraping 补丁] CRAWLER_MAX_NOTES_COUNT is a *run* budget, not a per-creator
+        # one. Passing the full cap to every creator means two creators with a cap of 25
+        # can yield 50 — and in the advanced field tier each surplus post costs a detail
+        # request. Carry the remaining quota across the loop so the total is respected.
+        remaining_quota = config.CRAWLER_MAX_NOTES_COUNT
         for creator_url in config.KS_CREATOR_ID_LIST:
+            if remaining_quota <= 0:
+                utils.logger.info(
+                    f"[KuaiShouCrawler.get_creators_and_videos] reached the run budget of "
+                    f"{config.CRAWLER_MAX_NOTES_COUNT} posts; skipping remaining creators"
+                )
+                break
             try:
                 # Parse creator URL to get user_id
                 creator_info: CreatorUrlInfo = parse_creator_info_from_url(creator_url)
@@ -431,16 +442,26 @@ class KuaishouCrawler(AbstractCrawler):
                 createor_info: Dict = await self.ks_client.get_creator_info(user_id=user_id)
                 if createor_info:
                     await kuaishou_store.save_creator(user_id, creator=createor_info)
+                else:
+                    # Do not fail the whole run over a missing profile, but say so:
+                    # silently skipping is how this stayed broken unnoticed.
+                    utils.logger.warning(
+                        f"[KuaiShouCrawler.get_creators_and_videos] No profile returned for "
+                        f"user_id:{user_id}; continuing with videos only"
+                    )
             except ValueError as e:
                 utils.logger.error(f"[KuaiShouCrawler.get_creators_and_videos] Failed to parse creator URL: {e}")
                 continue
 
-            # Get all video information of the creator
+            # Get the creator's videos, capped so a large account does not turn into
+            # hundreds of requests.
             all_video_list = await self.ks_client.get_all_videos_by_creator(
                 user_id=user_id,
                 crawl_interval=config.CRAWLER_MAX_SLEEP_SEC,
                 callback=self.fetch_creator_video_detail,
+                max_count=remaining_quota,
             )
+            remaining_quota -= len(all_video_list)
             utils.logger.info(
                 f"[KuaishouCrawler.get_creators_and_videos] creator: {user_id}, got {len(all_video_list)} videos"
             )
@@ -454,6 +475,20 @@ class KuaishouCrawler(AbstractCrawler):
         """
         Concurrently obtain the specified post list and save the data
         """
+        if config.ENABLE_SEARCH_BASIC_MODE:
+            # [agent-scraping 补丁] Basic mode: the creator feed already carries every
+            # field the store persists (id / caption / timestamp / author / likeCount /
+            # viewCount / collectCount), so fetching each video's detail page adds a
+            # request per item purely to obtain a download URL we do not want.
+            # Measured: 50 posts went from 137s (50 detail requests) to a few seconds.
+            for post_item in video_list:
+                await kuaishou_store.update_kuaishou_video(post_item)
+            utils.logger.info(
+                f"[KuaiShouCrawler.fetch_creator_video_detail] Basic mode: stored "
+                f"{len(video_list)} videos from the creator feed (no detail requests)"
+            )
+            return
+
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
         task_list = [
             self.get_video_info_task(post_item.get("photo", {}).get("id"), semaphore)

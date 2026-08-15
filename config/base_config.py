@@ -110,6 +110,21 @@ ENABLE_GET_MEIDAS = False
 # Whether to enable comment crawling mode. Comment crawling is enabled by default.
 ENABLE_GET_COMMENTS = True
 
+# [agent-scraping 补丁] 基础模式：不再为每条作品单独请求详情页，直接用列表数据落盘。
+# 作用于**关键词搜索**与**作者作品**两种模式（指定作品按 ID 取详情，不受影响）。
+#
+# 动机：详情请求的唯一独有产物往往是视频/图片下载直链，而多数使用场景并不需要它；
+# 为它逐条请求会成倍放大请求量与风控暴露（实测快手作者模式 50 条：详情占 97% 耗时）。
+# 注意：**作品落地页链接始终保留**（由列表里的 id 拼出），为空的只是下载直链。
+#
+# 各平台代价（2026-07-31 实测，详见 docs/todolists/completed/todolist3-20.md）：
+#   dy   —— 无损失，列表连赞/评/藏/转与正文都有
+#   ks   —— 无损失，且列表额外带收藏数（详情反而没有）
+#   bili —— 缺点赞/收藏/投币/分享（仅高级档展示这些）
+#   xhs  —— 缺正文；点赞为 "8.7万" 格式化字符串；作者模式无发布时间
+# 默认 False = 上游原行为。见 tools/basic_search_mode.py
+ENABLE_SEARCH_BASIC_MODE = False
+
 # Control the number of crawled first-level comments (single video/post)
 CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = 10
 

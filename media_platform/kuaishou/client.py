@@ -392,14 +392,20 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
         Kuaishou user homepage
         """
 
-        visionProfile = await self.get_creator_profile(user_id)
-        return visionProfile.get("userProfile")
+        # ``get_creator_profile`` returns the GraphQL ``data`` object, i.e.
+        # ``{"visionProfile": {"userProfile": ...}}`` — reading ``userProfile``
+        # straight off it always yielded ``None``, so creator profiles were never
+        # stored (the caller silently skips a falsy result).
+        response = await self.get_creator_profile(user_id)
+        vision_profile: Dict = response.get("visionProfile") or {}
+        return vision_profile.get("userProfile")
 
     async def get_all_videos_by_creator(
         self,
         user_id: str,
         crawl_interval: float = 1.0,
         callback: Optional[Callable] = None,
+        max_count: Optional[int] = None,
     ) -> List[Dict]:
         """
         Get all posts published by the specified user, this method will continue to find all post information under a user
@@ -407,11 +413,18 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
             user_id: User ID
             crawl_interval: Delay unit for crawling once (seconds)
             callback: Update callback function after one page crawl ends
+            max_count: Stop once this many posts have been collected. Without it a
+                creator with hundreds of posts would be crawled in full.
         Returns:
 
         """
         result = []
         pcursor = ""
+
+        # A non-positive budget means "nothing left to collect" — return before spending a
+        # request. Reachable when the caller carries a shared quota across creators.
+        if max_count is not None and max_count <= 0:
+            return result
 
         while pcursor != "no_more":
             videos_res = await self.get_video_by_creater_v2(user_id, pcursor)
@@ -440,6 +453,18 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
             if not videos:
                 pcursor = "no_more"
                 break
+
+            # Trim to the remaining quota *before* handing the page to the callback.
+            # Checking only after extending would let a whole page through: with 20 posts
+            # per page and max_count=25, page 2 would push the total to 40. That is not
+            # merely 15 extra rows on disk — in the advanced field tier each of them costs
+            # a detail request, and they also flow into the caller's comment batch. The
+            # page itself is already fetched, so trimming here costs nothing.
+            if max_count is not None:
+                remaining = max_count - len(result)
+                if remaining <= 0:
+                    break
+                videos = videos[:remaining]
 
             if callback:
                 await callback(videos)

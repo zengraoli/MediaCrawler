@@ -297,6 +297,19 @@ class DouYinCrawler(AbstractCrawler):
         """
         Concurrently obtain the specified post list and save the data
         """
+        if config.ENABLE_SEARCH_BASIC_MODE:
+            # [agent-scraping 补丁] Basic mode: the creator feed already contains every
+            # persisted field — desc, create_time, author and the full statistics block
+            # (digg/comment/share/collect). Measured on a live account, the per-item
+            # detail request adds nothing but a download URL, so skip it entirely.
+            for post_item in video_list:
+                await douyin_store.update_douyin_aweme(aweme_item=post_item)
+            utils.logger.info(
+                f"[DouYinCrawler.fetch_creator_video_detail] Basic mode: stored "
+                f"{len(video_list)} posts from the creator feed (no detail requests)"
+            )
+            return
+
         semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
         task_list = [self.get_aweme_detail(post_item.get("aweme_id"), semaphore) for post_item in video_list]
 

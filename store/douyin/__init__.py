@@ -184,6 +184,16 @@ async def update_douyin_aweme(aweme_item: Dict):
         "note_download_url": ",".join(_extract_note_image_list(aweme_item)),
         "source_keyword": source_keyword_var.get(),
     }
+    if not config.ENABLE_GET_MEIDAS:
+        # [agent-scraping 补丁] These three columns exist to feed the media downloader,
+        # and Douyin is the one platform that embeds playable URLs in the *list* payload
+        # too — so skipping the detail request does not keep them out of the output.
+        # This deployment never wants media direct links (search, creator and specified
+        # alike), so tie them to the downloader switch rather than to the field tier:
+        # "no download, no download URL" holds in every mode. The landing page
+        # (aweme_url) always stays — that is the thing we actually collect.
+        for media_field in ("video_download_url", "music_download_url", "note_download_url"):
+            save_content_item[media_field] = ""
     utils.logger.info(f"[store.douyin.update_douyin_aweme] douyin aweme id:{aweme_id}, title:{save_content_item.get('title')}")
     await DouyinStoreFactory.create_store().store_content(content_item=save_content_item)
 

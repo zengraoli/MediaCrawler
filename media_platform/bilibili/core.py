@@ -44,6 +44,7 @@ from base.base_crawler import AbstractCrawler
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import bilibili as bilibili_store
 from tools import utils
+from tools import basic_search_mode  # [agent-scraping 补丁] 基础模式（免详情）搜索卡映射
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -216,19 +217,28 @@ class BilibiliCrawler(AbstractCrawler):
                     utils.logger.info(f"[BilibiliCrawler.search_by_keywords] No more videos for '{keyword}', moving to next keyword.")
                     break
 
-                semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
-                task_list = []
-                try:
-                    task_list = [self.get_video_info_task(aid=video_item.get("aid"), bvid="", semaphore=semaphore) for video_item in video_list]
-                except Exception as e:
-                    utils.logger.warning(f"[BilibiliCrawler.search_by_keywords] error in the task list. The video for this page will not be included. {e}")
-                video_items = await asyncio.gather(*task_list)
-                for video_item in video_items:
-                    if video_item:
+                if config.ENABLE_SEARCH_BASIC_MODE:
+                    # [agent-scraping 补丁] 基础模式：不进 View 详情，直接用搜索卡落盘。
+                    # up 主资料（update_up_info）与媒体下载依赖详情结构，基础模式下跳过。
+                    basic_items = basic_search_mode.bili_cards_to_videos(video_list)
+                    for video_item in basic_items:
                         video_id_list.append(video_item.get("View").get("aid"))
                         await bilibili_store.update_bilibili_video(video_item)
-                        await bilibili_store.update_up_info(video_item)
-                        await self.get_bilibili_video(video_item, semaphore)
+                    utils.logger.info(f"[BilibiliCrawler.search_by_keywords] Basic mode: stored {len(basic_items)} videos from search cards (no detail requests)")
+                else:
+                    semaphore = asyncio.Semaphore(config.MAX_CONCURRENCY_NUM)
+                    task_list = []
+                    try:
+                        task_list = [self.get_video_info_task(aid=video_item.get("aid"), bvid="", semaphore=semaphore) for video_item in video_list]
+                    except Exception as e:
+                        utils.logger.warning(f"[BilibiliCrawler.search_by_keywords] error in the task list. The video for this page will not be included. {e}")
+                    video_items = await asyncio.gather(*task_list)
+                    for video_item in video_items:
+                        if video_item:
+                            video_id_list.append(video_item.get("View").get("aid"))
+                            await bilibili_store.update_bilibili_video(video_item)
+                            await bilibili_store.update_up_info(video_item)
+                            await self.get_bilibili_video(video_item, semaphore)
                 page += 1
 
                 # Sleep after page navigation
@@ -376,8 +386,32 @@ class BilibiliCrawler(AbstractCrawler):
         pn = 1
         while True:
             result = await self.bili_client.get_creator_videos(creator_id, pn, ps)
-            video_bvids_list = [video["bvid"] for video in result["list"]["vlist"]]
-            await self.get_specified_videos(video_bvids_list)
+            vlist = result["list"]["vlist"]
+
+            if config.ENABLE_SEARCH_BASIC_MODE:
+                # [agent-scraping 补丁] Basic mode: vlist already carries title, description,
+                # publish time, author, play count, comment count, cover and aid — the old
+                # path threw all of that away, kept only bvid and re-fetched every video's
+                # detail page. Only like/favorite/coin/share need the detail call, and those
+                # are shown in the advanced tier alone.
+                basic_items = basic_search_mode.bili_vlist_to_videos(vlist)
+                for video_item in basic_items:
+                    await bilibili_store.update_bilibili_video(video_item)
+                utils.logger.info(
+                    f"[BilibiliCrawler.get_creator_videos] Basic mode: stored "
+                    f"{len(basic_items)} videos from the creator feed (no detail requests)"
+                )
+                # Bilibili is the only platform that hangs comment collection off the
+                # detail path (the others batch comments in get_creators_and_videos), so
+                # the basic branch has to drive it explicitly — otherwise turning the
+                # field tier down would silently turn comment crawling off with it.
+                # batch_get_video_comments is itself a no-op unless ENABLE_GET_COMMENTS.
+                await self.batch_get_video_comments(
+                    [item["View"]["aid"] for item in basic_items if item["View"].get("aid")]
+                )
+            else:
+                video_bvids_list = [video["bvid"] for video in vlist]
+                await self.get_specified_videos(video_bvids_list)
             if int(result["page"]["count"]) <= pn * ps:
                 break
             await asyncio.sleep(config.CRAWLER_MAX_SLEEP_SEC)
