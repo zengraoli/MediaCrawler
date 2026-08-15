@@ -3,12 +3,17 @@
 
 The platform rejects the old GraphQL ``visionProfilePhotoList`` operation with
 ``result=50``, and signing the GraphQL endpoint does not help — only the REST
-endpoint accepts the ``__NS_hxfalcon`` signature.
+endpoint accepts the ``__NS_hxfalcon`` signature (upstream 2e558f1 signs via
+the browser page).
 
 Unlike the keyword search, this endpoint needs no session id: its cursor is
 self-contained and consecutive pages do not overlap.
 
-No network access: the HTTP client is replaced with a stub.
+Also pins the local patches that must survive every upgrade (todolist3-25 §6.3):
+max_count truncation (trim-before-callback), empty-cursor stop, run-level budget
+across creators, and the get_creator_info unwrapping fix.
+
+No network access: the playwright sign helper and the HTTP client are stubbed.
 """
 import asyncio
 import json
@@ -35,6 +40,9 @@ def _make_client(monkeypatch, responses):
     queue = list(responses)
     captured = []
 
+    async def fake_sign(page, uri, query, body):
+        return "SIGN"
+
     class _FakeAsyncClient:
         async def __aenter__(self):
             return self
@@ -46,17 +54,22 @@ def _make_client(monkeypatch, responses):
             captured.append(
                 {
                     "url": url,
-                    "params": kwargs.get("params"),
                     "data": kwargs.get("data"),
-                    "headers": kwargs.get("headers"),
                 }
             )
             payload = queue.pop(0) if queue else {"result": 1, "feeds": [], "pcursor": "no_more"}
             return _FakeResponse(payload)
 
-    # 不要 patch asyncio.sleep：ks_client_mod.asyncio 就是全局模块，替换成调用自身的
-    # lambda 会无限递归。测试统一传 crawl_interval=0，sleep(0) 本就是瞬时的。
+    monkeypatch.setattr(ks_client_mod, "get_ks_sign_from_playwright", fake_sign)
     monkeypatch.setattr(ks_client_mod, "make_async_client", lambda **kw: _FakeAsyncClient())
+
+    # 翻页间固定延时带 1-3s 随机抖动（上游 071c8c0 限流缓解），测试里置为 no-op。
+    # ks_client_mod.asyncio 即全局模块；monkeypatch 负责恢复，fake 不得再调
+    # asyncio.sleep（会无限递归）。
+    async def fake_sleep(seconds):
+        pass
+
+    monkeypatch.setattr(ks_client_mod.asyncio, "sleep", fake_sleep)
 
     client = ks_client_mod.KuaiShouClient(
         headers={"Cookie": "kwfv1=TESTVALUE", "User-Agent": "ua"},
@@ -90,21 +103,11 @@ def _page(ids, pcursor):
 def test_creator_request_body_shape(monkeypatch):
     client, captured = _make_client(monkeypatch, _page(["a"], "no_more"))
 
-    _run(client.get_video_by_creator_v2(user_id="3xabc"))
+    _run(client.get_video_by_creater_v2("3xabc"))
 
-    assert captured[0]["url"].endswith("/rest/v/profile/feed")
+    assert captured[0]["url"].endswith("/rest/v/profile/feed?__NS_hxfalcon=SIGN&caver=2")
     body = json.loads(captured[0]["data"])
     assert body == {"user_id": "3xabc", "pcursor": "", "page": "profile"}
-
-
-def test_creator_request_is_signed(monkeypatch):
-    client, captured = _make_client(monkeypatch, _page(["a"], "no_more"))
-
-    _run(client.get_video_by_creator_v2(user_id="3xabc"))
-
-    assert "__NS_hxfalcon" in captured[0]["params"]
-    assert captured[0]["params"]["caver"] == "2"
-    assert captured[0]["headers"]["kww"] == "TESTVALUE"
 
 
 # --------------------------------------------------------------------------- #
@@ -153,7 +156,7 @@ def test_stops_on_empty_feed(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# max_count guard
+# max_count guard（本地补丁，升级不得丢）
 # --------------------------------------------------------------------------- #
 
 
@@ -238,24 +241,17 @@ def test_callback_receives_each_page(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# error classification (shared with the search migration)
+# error classification（上游统一抛 "REST API V2 error: {result}"）
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize(
-    "payload,expected",
-    [
-        ({"result": 50, "error_msg": "签名验证失败"}, "signature rejected"),
-        ({"result": 109, "error_msg": "登录失效"}, "login state is invalid"),
-        ({"result": 777, "error_msg": "x"}, "result=777"),
-    ],
-)
-def test_error_classification(monkeypatch, payload, expected):
-    client, _ = _make_client(monkeypatch, payload)
+@pytest.mark.parametrize("code", [50, 109, 777])
+def test_error_code_surfaces(monkeypatch, code):
+    client, _ = _make_client(monkeypatch, {"result": code, "error_msg": "x"})
 
     with pytest.raises(DataFetchError) as excinfo:
-        _run(client.get_video_by_creator_v2(user_id="u"))
-    assert expected in str(excinfo.value)
+        _run(client.get_video_by_creater_v2("u"))
+    assert f"'result': {code}" in str(excinfo.value)
 
 
 def test_old_graphql_method_is_kept():
@@ -265,7 +261,7 @@ def test_old_graphql_method_is_kept():
 
 
 # --------------------------------------------------------------------------- #
-# creator profile unwrapping
+# creator profile unwrapping（本地补丁，升级不得丢）
 # --------------------------------------------------------------------------- #
 
 
@@ -307,7 +303,7 @@ def test_creator_info_returns_none_when_absent(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# run-level budget across multiple creators
+# run-level budget across multiple creators（本地补丁，升级不得丢）
 # --------------------------------------------------------------------------- #
 
 
@@ -315,7 +311,7 @@ def test_budget_is_shared_across_creators(monkeypatch):
     """Regression: CRAWLER_MAX_NOTES_COUNT is a *run* budget, not a per-creator one.
 
     Passing the full cap to every creator meant two creators with a cap of 25 could yield
-    50 — and in the advanced field tier every surplus post costs a detail request. The
+    50 — and in the advanced field tier each surplus post costs a detail request. The
     panel watchdog only polls once a second, so it cannot prevent the overshoot, only
     notice it afterwards.
     """

@@ -128,12 +128,20 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
             await self._refresh_proxy_if_expired()
 
             # 签名绑定请求内容和时间窗口，重试时必须重新生成
-            sign = await get_ks_sign_from_playwright(
-                self.playwright_page,
-                uri,
-                {"caver": 2},
-                data,
-            )
+            # [agent-scraping 补丁] 签名获取失败必须可指认：playwright 的原始异常
+            # （wait_for_function 超时 / evaluate reject）文案无法定位原因；按约束
+            # 此处不允许重试或降级，包成 DataFetchError 立即终止本次 run。
+            try:
+                sign = await get_ks_sign_from_playwright(
+                    self.playwright_page,
+                    uri,
+                    {"caver": 2},
+                    data,
+                )
+            except Exception as exc:
+                raise DataFetchError(
+                    f"[KuaiShouClient] 快手签名获取失败 (browser sign for {uri}): {exc!r}"
+                ) from exc
 
             json_str = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
             async with make_async_client(proxy=self.proxy) as client:
@@ -468,7 +476,19 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
 
             if callback:
                 await callback(videos)
-            # 固定延时基础上加 1-3 秒随机抖动，降低服务端限流概率
+            # 固定延时基础上加 1-3 秒随机抖动，降低服务端限流概率（上游 071c8c0）
             await asyncio.sleep(crawl_interval + random.uniform(1, 3))
             result.extend(videos)
+
+            if max_count is not None and len(result) >= max_count:
+                utils.logger.info(
+                    f"[KuaiShouClient.get_all_videos_by_creator] reached max_count={max_count} "
+                    f"for user_id:{user_id}, stopping"
+                )
+                break
+
+            # [agent-scraping 补丁] 空游标与 "no_more" 都表示没有下一页；
+            # 上游只拦 no_more，空游标会以 pcursor="" 重复请求同一页。
+            if not pcursor or pcursor == "no_more":
+                break
         return result
