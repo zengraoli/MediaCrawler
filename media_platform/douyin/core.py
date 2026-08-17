@@ -160,7 +160,14 @@ class DouYinCrawler(AbstractCrawler):
                 if "data" not in posts_res:
                     utils.logger.error(f"[DouYinCrawler.search] search douyin keyword: {keyword} failed，账号也许被风控了。")
                     break
-                dy_search_id = posts_res.get("extra", {}).get("logid", "")
+                # [agent-scraping 补丁] 会话 cursor 首页捕获后固定复用：网页前端的 search_id
+                # 全程恒定（2026-08-18 CDP 探针 11 页实测，todolist3-28 §8.2），而每页响应的
+                # extra.logid 各不相同、从不是下一页的 cursor——上游每页轮换会在深页被喂空页
+                # （根因 A）。复核：重跑探针脚本或看 run 日志 offset 40+ 仍有 data；
+                # 若深页仍空，备选方案 = 客户端自造 logid 形态常量 cursor（14 位时间戳 +
+                # 20 位大写十六进制，与实测格式一致）。
+                if not dy_search_id:
+                    dy_search_id = posts_res.get("extra", {}).get("logid", "")
                 page_aweme_list = []
                 for post_item in posts_res.get("data"):
                     try:

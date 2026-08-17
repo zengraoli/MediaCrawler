@@ -194,7 +194,9 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
             'is_filter_search': '0',
             'from_group_id': '7378810571505847586',
             'offset': offset,
-            'count': '15',
+            # [agent-scraping 补丁] count=10 对齐网页真实前端（CDP 实测 11 页全为 10，
+            # todolist3-28 §8.2）。上游的 15 与 core.py 的 dy_limit_count=10 错位 → 跨页窗口重叠。
+            'count': '10',
             'need_filter_settings': '1',
             'list_type': 'multi',
             'search_id': search_id,
