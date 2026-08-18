@@ -50,12 +50,12 @@ from .login import DouYinLogin
 def _gen_search_cursor() -> str:
     """[agent-scraping 补丁] 生成抖音搜索会话 cursor：14 位本地时间戳 + 20 位大写十六进制。
 
-    两轮 CDP 探针实测（开发机 2026-08-18 01:05 11 页、目标机 15:22 13 页，todolist3-28
-    §8.2/§10）：网页前端的 search_id 是会话起点自造、全程恒定的 logid 形态值；每页响应的
-    extra.logid 各不相同、从不是下页 cursor。v1 曾冻结首响应 logid——开发机（热会话）可翻
-    5 页，目标机（冷会话）第 5 页即被喂空页，而同会话网页 offset 40~130 全有货：响应 logid
-    的翻页深度配额随会话信任浮动，不可依赖。v2 与网页对齐：自造常量。
-    复核：run 日志 offset 40+ 仍有 data（目标机冷会话是关键用例）。
+    两轮 CDP 探针实测（开发机 11 页、目标机 13 页，todolist3-28 §8.2/§10）：网页前端的
+    search_id 是会话起点自造、全程恒定的 logid 形态值；每页响应的 extra.logid 各不相同、
+    从不是下页 cursor——上游每页轮换与网页行为不符，故改为自造常量对齐。
+    注：曾把「深页空页」归因于 cursor 轮换/借用，终局复测（同网络同参数，45 分钟前后
+    失败→成功）证明空页主因是**会话风险标记**（页面侧表现为验证码，数十分钟自愈或
+    人工过码即清），与 cursor 策略无关；本函数的留存依据是网页行为对齐，不是空页修复。
     """
     return time.strftime("%Y%m%d%H%M%S") + "".join(random.choices("0123456789ABCDEF", k=20))
 
