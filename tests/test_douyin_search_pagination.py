@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""douyin 搜索分页补丁单测（agent-scraping todolist3-28 根因 A）。
+"""douyin 搜索分页补丁单测（agent-scraping todolist3-28 根因 A，v2）。
 
-依据（2026-08-18 CDP 探针，11 页实测，见 todolist3-28 §8.2）：网页真实前端的
-search_id 是会话起点签发、全程恒定的 cursor；每页响应的 extra.logid 各不相同、
-从不是下一页的 cursor；count=10、offset 步进 10。上游错在 count=15（窗口错位）
-+ 每页轮换 extra.logid（cursor 漂移 → 深页空页）。
+依据（两轮 CDP 探针：开发机 2026-08-18 01:05 11 页、目标机 15:22 13 页，
+见 todolist3-28 §8.2/§10）：网页前端的 search_id 是会话起点自造、全程恒定的
+logid 形态 cursor（14 位时间戳 + 20 位大写十六进制）；每页响应的 extra.logid
+各不相同、从不是下页 cursor，其翻页深度配额随会话信任浮动（v1 冻结首响应
+logid 在目标机冷会话第 5 页即空）。v2 与网页对齐：自造常量。
 """
+
+import re
 
 import pytest
 
@@ -55,7 +58,7 @@ async def test_search_request_params_match_web_frontend():
     assert captured["params"]["search_id"] == "sid-x"
 
 
-# ---------------- core 级：cursor 复用 / 无 cursor / 空页 ----------------
+# ---------------- core 级：自造常量 cursor / 不采响应 logid / 空页 ----------------
 
 class FakeClient:
     """按调用次序出队响应的假 dy_client，记录每次请求的 offset / search_id。"""
@@ -87,8 +90,8 @@ def _prepared_crawler(monkeypatch, responses) -> tuple[DouYinCrawler, FakeClient
 
 
 @pytest.mark.asyncio
-async def test_search_freezes_first_session_cursor(monkeypatch):
-    """会话 cursor 只在首页捕获、全程复用——不再每页轮换 extra.logid（每页 logid 各不相同）。"""
+async def test_search_uses_constant_generated_cursor(monkeypatch):
+    """cursor 自造于会话起点：首页即携带、全程恒定、logid 形态（两轮探针实测格式）。"""
     monkeypatch.setattr(config, "CRAWLER_MAX_NOTES_COUNT", 30)  # 3 页 × 10
     crawler, fake = _prepared_crawler(
         monkeypatch, [_page_body("L1"), _page_body("L2"), _page_body("L3"), _page_body("L4")]
@@ -97,23 +100,22 @@ async def test_search_freezes_first_session_cursor(monkeypatch):
     await crawler.search()
 
     assert [c["offset"] for c in fake.calls] == [0, 10, 20]   # 步进 10
-    assert fake.calls[0]["search_id"] == ""                   # 首页空 cursor（上游原状）
-    assert fake.calls[1]["search_id"] == "L1"                 # 复用首页响应携带的 cursor
-    assert fake.calls[2]["search_id"] == "L1"                 # 不轮换成第 2 页的 L2
+    ids = [c["search_id"] for c in fake.calls]
+    assert ids[0] and ids[0] == ids[1] == ids[2]              # 全程恒定，首页即携带
+    assert re.fullmatch(r"\d{14}[0-9A-F]{20}", ids[0])        # 14 位时间戳 + 20 位大写十六进制
 
 
 @pytest.mark.asyncio
-async def test_search_without_logid_keeps_empty_cursor(monkeypatch):
-    """响应不带 extra.logid 时，search_id 全程保持 ""——与上游首页行为一致，照常翻页。"""
+async def test_search_never_adopts_response_logid(monkeypatch):
+    """每页响应 extra.logid 各不相同——v2 一律不采用（v1 的教训：其深度配额随会话信任浮动）。"""
     monkeypatch.setattr(config, "CRAWLER_MAX_NOTES_COUNT", 20)  # 2 页 × 10
-    no_cursor = {"status_code": 0, "has_more": 1,
-                 "data": [{"aweme_info": {"aweme_id": "a", "aweme_type": 0}}]}
-    crawler, fake = _prepared_crawler(monkeypatch, [no_cursor, no_cursor])
+    crawler, fake = _prepared_crawler(monkeypatch, [_page_body("L1"), _page_body("L2")])
 
     await crawler.search()
 
     assert len(fake.calls) == 2
-    assert all(c["search_id"] == "" for c in fake.calls)
+    assert fake.calls[0]["search_id"] == fake.calls[1]["search_id"]
+    assert fake.calls[0]["search_id"] not in ("L1", "L2")
 
 
 @pytest.mark.asyncio
@@ -128,4 +130,4 @@ async def test_search_stops_on_empty_page(monkeypatch):
     await crawler.search()
 
     assert len(fake.calls) == 2
-    assert fake.calls[1]["search_id"] == "L1"
+    assert fake.calls[1]["search_id"] == fake.calls[0]["search_id"]

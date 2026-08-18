@@ -20,6 +20,7 @@
 import asyncio
 import os
 import random
+import time
 from asyncio import Task
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -44,6 +45,19 @@ from .exception import DataFetchError
 from .field import PublishTimeType
 from .help import parse_video_info_from_url, parse_creator_info_from_url
 from .login import DouYinLogin
+
+
+def _gen_search_cursor() -> str:
+    """[agent-scraping 补丁] 生成抖音搜索会话 cursor：14 位本地时间戳 + 20 位大写十六进制。
+
+    两轮 CDP 探针实测（开发机 2026-08-18 01:05 11 页、目标机 15:22 13 页，todolist3-28
+    §8.2/§10）：网页前端的 search_id 是会话起点自造、全程恒定的 logid 形态值；每页响应的
+    extra.logid 各不相同、从不是下页 cursor。v1 曾冻结首响应 logid——开发机（热会话）可翻
+    5 页，目标机（冷会话）第 5 页即被喂空页，而同会话网页 offset 40~130 全有货：响应 logid
+    的翻页深度配额随会话信任浮动，不可依赖。v2 与网页对齐：自造常量。
+    复核：run 日志 offset 40+ 仍有 data（目标机冷会话是关键用例）。
+    """
+    return time.strftime("%Y%m%d%H%M%S") + "".join(random.choices("0123456789ABCDEF", k=20))
 
 
 class DouYinCrawler(AbstractCrawler):
@@ -135,7 +149,9 @@ class DouYinCrawler(AbstractCrawler):
             utils.logger.info(f"[DouYinCrawler.search] Current keyword: {keyword}")
             aweme_list: List[str] = []
             page = 0
-            dy_search_id = ""
+            # [agent-scraping 补丁] 会话 cursor 自造于会话起点、首页起全程固定（v2，依据见
+            # _gen_search_cursor 注释）——不再读任何响应字段
+            dy_search_id = _gen_search_cursor()
             while (page - start_page + 1) * dy_limit_count <= config.CRAWLER_MAX_NOTES_COUNT:
                 if page < start_page:
                     utils.logger.info(f"[DouYinCrawler.search] Skip {page}")
@@ -160,14 +176,6 @@ class DouYinCrawler(AbstractCrawler):
                 if "data" not in posts_res:
                     utils.logger.error(f"[DouYinCrawler.search] search douyin keyword: {keyword} failed，账号也许被风控了。")
                     break
-                # [agent-scraping 补丁] 会话 cursor 首页捕获后固定复用：网页前端的 search_id
-                # 全程恒定（2026-08-18 CDP 探针 11 页实测，todolist3-28 §8.2），而每页响应的
-                # extra.logid 各不相同、从不是下一页的 cursor——上游每页轮换会在深页被喂空页
-                # （根因 A）。复核：重跑探针脚本或看 run 日志 offset 40+ 仍有 data；
-                # 若深页仍空，备选方案 = 客户端自造 logid 形态常量 cursor（14 位时间戳 +
-                # 20 位大写十六进制，与实测格式一致）。
-                if not dy_search_id:
-                    dy_search_id = posts_res.get("extra", {}).get("logid", "")
                 page_aweme_list = []
                 for post_item in posts_res.get("data"):
                     try:
